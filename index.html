@@ -476,18 +476,39 @@ var NOTE_INDEX = {
   Bb: 10,
   B: 11
 };
-var CHORD_RE = /^([A-G](?:#|b)?)((?:m|maj|min|dim|aug|sus|add|M)?[0-9]*(?:\([^)]*\))?(?:[+°ºøΔ-]?[0-9]*)*(?:sus[24])?(?:add[0-9]+)?)(\/([A-G](?:#|b)?))?$/;
+// ===== notacao brasileira de acordes =====
+var NUM_RE = "(?:1[13]|\\d)"; // 11, 13 ou digito
+var ALT_RE = "(?:[#b]?" + NUM_RE + "[+\\-]?|[+\\-]" + NUM_RE + ")"; // b9, #11, 13-, 5-...
+var PAREN_RE = "\\(" + ALT_RE + "(?:/" + ALT_RE + ")*\\)"; // (9), (b9/#11), (6/9)
+var ATOM_RE = "(?:m(?!aj)|maj|min|dim|aug|sus|add|M|\u0394|[\u00b0\u00baø]|\\+|\\-|" + NUM_RE + "|[#b]" + NUM_RE + "|/" + NUM_RE + "[+\\-]?|" + PAREN_RE + ")";
+var CHORD_RE = new RegExp("^([A-G](?:#|b)?)(" + ATOM_RE + "*)(/[A-G](?:#|b)?)?$");
+
+// limpa pontuacao desbalanceada nas bordas: "(D7/9" -> "D7/9", "G7)" -> "G7"
+function cleanChordToken(tok) {
+  var t = tok.replace(/^[\[{]+|[\]}]+$/g, "").replace(/[.,;:]+$/g, "");
+  while (t.charAt(0) === "(" && t.split("(").length - 1 > t.split(")").length - 1) t = t.slice(1);
+  while (t.charAt(t.length - 1) === ")" && t.split(")").length - 1 > t.split("(").length - 1) t = t.slice(0, -1);
+  return t;
+}
+
+// separadores neutros: nao contam nem como acorde nem como palavra
+function isNeutralToken(tok) {
+  var t = cleanChordToken(tok);
+  if (!t) return true;
+  return /^[\/|%.\-\u2013\u2014]+$/.test(t) || /^\d+x?$/i.test(t) || /^x\d+$/i.test(t);
+}
 var KEYS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B", "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"];
 function isChordToken(tok) {
-  var clean = tok.replace(/[|:%().,]/g, "");
-  if (!clean) return true;
-  return CHORD_RE.test(clean);
+  var t = cleanChordToken(tok);
+  if (!t) return true;
+  if (t.indexOf("--") >= 0 || t.indexOf("|") >= 0) return false; // tablatura
+  return CHORD_RE.test(t);
 }
 function isChordLine(line) {
   var toks = line.trim().split(/\s+/).filter(Boolean);
   if (!toks.length) return false;
   var real = toks.filter(function (t) {
-    return t.replace(/[|:%().,]/g, "").length > 0;
+    return !isNeutralToken(t);
   });
   if (!real.length) return false;
   return real.filter(isChordToken).length / real.length >= 0.6;
@@ -512,21 +533,25 @@ function transposeNote(note, semi, flat) {
   return (flat ? NOTES_FLAT : NOTES_SHARP)[(i + semi + 120) % 12];
 }
 function transposeChordToken(tok, semi, flat) {
-  var m = tok.match(/^([A-G](?:#|b)?)(.*)$/);
+  var m = tok.match(/^([\[({]*)([A-G](?:#|b)?)([\s\S]*)$/);
   if (!m) return tok;
-  var _m = _slicedToArray(m, 3),
-    root = _m[1],
-    rest = _m[2];
-  rest = rest.replace(/\/([A-G](?:#|b)?)/g, function (_, bass) {
+  var prefix = m[1],
+    root = m[2],
+    rest = m[3];
+  // baixo invertido: /Nota no FINAL do token (E7/9 tem extensao, nao baixo)
+  rest = rest.replace(/\/([A-G](?:#|b)?)(?=[\)\]}.,]*$)/, function (_, bass) {
     return "/" + transposeNote(bass, semi, flat);
   });
-  return transposeNote(root, semi, flat) + rest;
+  return prefix + transposeNote(root, semi, flat) + rest;
 }
 function transposeLine(line, semi, flat) {
   if (!semi) return line;
-  return line.replace(/([A-G](?:#|b)?)((?:m|maj|min|dim|aug|sus|add|M)?[0-9]*(?:\([^)]*\))?(?:\/[A-G](?:#|b)?)?)/g, function (full) {
-    return transposeChordToken(full, semi, flat);
-  });
+  // transpoe token a token, preservando espacamento e rotulos como [Intro]
+  return line.split(/(\s+)/).map(function (part) {
+    if (!part.trim()) return part;
+    if (isNeutralToken(part) || !isChordToken(part)) return part;
+    return transposeChordToken(part, semi, flat);
+  }).join("");
 }
 function escHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -539,8 +564,9 @@ function extractChords(text) {
   text.split("\n").forEach(function (line) {
     if (!isChordLine(line)) return;
     line.trim().split(/\s+/).forEach(function (tok) {
-      var clean = tok.replace(/[|:%().,]/g, "");
-      var m = clean.match(CHORD_RE);
+      if (isNeutralToken(tok)) return;
+      var t = cleanChordToken(tok);
+      var m = t.match(CHORD_RE);
       if (m && m[1]) chords.push({
         root: m[1],
         quality: m[2] || ""
@@ -555,7 +581,7 @@ function inferKey(text) {
   var chords = extractChords(text);
   if (!chords.length) return null;
   var isMinorQ = function isMinorQ(q) {
-    return /^m(?!aj)/.test(q) || /^min/.test(q);
+    return /^(m(?!aj)|min|dim)/.test(q) || /[\u00b0\u00ba]/.test(q);
   };
   // graus diatônicos: [semitons a partir da tônica, é menor?]
   var MAJOR_DEG = [[0, false], [2, true], [4, true], [5, false], [7, false], [9, true]];
